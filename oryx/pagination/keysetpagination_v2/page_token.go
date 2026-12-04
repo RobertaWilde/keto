@@ -25,19 +25,43 @@ import (
 // and vice versa.
 const pageTokenContext = "ory/keysetpagination_v2/page_token"
 
+const (
+	// DefaultPageTokenTTL is how long a page token can be used.
+	DefaultPageTokenTTL = time.Hour
+	// DefaultSnapshotTTL is how long a snapshot remains readable after it was
+	// created. It is intentionally independent of the page token TTL so that
+	// following pages cannot extend the lifetime of a snapshot.
+	DefaultSnapshotTTL = time.Hour
+)
+
 // fallbackEncryptionKey seals page tokens when no pagination secrets are
 // configured. It is well known, so those tokens are only obfuscated, not
 // authenticated. Configure pagination secrets to authenticate tokens.
 var fallbackEncryptionKey [32]byte
 
 type (
+	// Snapshot identifies a consistent point-in-time view of the data that is
+	// paginated. The version is opaque to generic pagination consumers.
+	Snapshot struct {
+		Version   int64
+		ExpiresAt time.Time
+	}
 	PageToken struct {
 		testNow func() time.Time
 		cols    []Column
+		// snapshot is carried through all pages of a paginated read. Keeping it
+		// separate from cols ensures it never becomes part of the keyset query.
+		snapshot *Snapshot
 	}
 	jsonPageToken = struct {
-		ExpiresAt time.Time    `json:"e"`
-		Cols      []jsonColumn `json:"c"`
+		ExpiresAt time.Time     `json:"e"`
+		Cols      []jsonColumn  `json:"c"`
+		Snapshot  *jsonSnapshot `json:"s,omitempty"`
+	}
+
+	jsonSnapshot = struct {
+		Version   int64     `json:"v"`
+		ExpiresAt time.Time `json:"e"`
 	}
 
 	jsonColumn = struct {
@@ -64,6 +88,28 @@ type (
 
 func (t PageToken) Columns() []Column { return t.cols }
 
+// Snapshot returns the snapshot bound to this token, if any.
+func (t PageToken) Snapshot() (Snapshot, bool) {
+	if t.snapshot == nil {
+		return Snapshot{}, false
+	}
+	return *t.snapshot, true
+}
+
+// WithSnapshot returns a copy of the token bound to the given snapshot.
+func (t PageToken) WithSnapshot(s Snapshot) PageToken {
+	t.snapshot = &s
+	return t
+}
+
+// NewSnapshot creates a snapshot with the default lifetime.
+func NewSnapshot(version int64) Snapshot {
+	return Snapshot{
+		Version:   version,
+		ExpiresAt: time.Now().Add(DefaultSnapshotTTL).UTC(),
+	}
+}
+
 // Encrypt encrypts the page token using the first key in the provided keyset.
 // It uses a fallback key if no keys are provided.
 func (t PageToken) Encrypt(keys [][32]byte) string {
@@ -89,8 +135,14 @@ func (t PageToken) MarshalJSON() ([]byte, error) {
 		now = t.testNow
 	}
 	toEncode := jsonPageToken{
-		ExpiresAt: now().Add(time.Hour).UTC(),
+		ExpiresAt: now().Add(DefaultPageTokenTTL).UTC(),
 		Cols:      make([]jsonColumn, len(t.cols)),
+	}
+	if t.snapshot != nil {
+		toEncode.Snapshot = &jsonSnapshot{
+			Version:   t.snapshot.Version,
+			ExpiresAt: t.snapshot.ExpiresAt.UTC(),
+		}
 	}
 	for i, col := range t.cols {
 		toEncode.Cols[i] = jsonColumn{
@@ -135,10 +187,20 @@ func ErrPageTokenExpired() *herodot.DefaultError {
 	return herodot.ErrBadRequest().WithError("page token expired, do not persist page tokens")
 }
 
+func ErrSnapshotExpired() *herodot.DefaultError {
+	return herodot.ErrBadRequest().WithError("snapshot expired, restart pagination without a page token")
+}
+
 func (t *PageToken) UnmarshalJSON(data []byte) error {
 	rawToken := jsonPageToken{}
 	if err := json.Unmarshal(data, &rawToken); err != nil {
 		return err
+	}
+	if rawToken.Snapshot != nil {
+		t.snapshot = &Snapshot{
+			Version:   rawToken.Snapshot.Version,
+			ExpiresAt: rawToken.Snapshot.ExpiresAt,
+		}
 	}
 	t.cols = make([]Column, len(rawToken.Cols))
 	for i, col := range rawToken.Cols {
@@ -169,6 +231,9 @@ func (t *PageToken) UnmarshalJSON(data []byte) error {
 	if rawToken.ExpiresAt.Before(now().UTC()) {
 		return errors.WithStack(ErrPageTokenExpired())
 	}
+	if t.snapshot != nil && t.snapshot.ExpiresAt.Before(now().UTC()) {
+		return errors.WithStack(ErrSnapshotExpired())
+	}
 	return nil
 }
 
@@ -192,7 +257,8 @@ func (t *PageToken) encrypt(key [32]byte) (string, error) {
 		return "", errors.Wrap(err, "cannot generate nonce")
 	}
 
-	return base64.URLEncoding.EncodeToString(a.Seal(nonce, nonce, raw, []byte(pageTokenContext))), nil
+	sealed := a.Seal(nil, nonce, raw, []byte(pageTokenContext))
+	return base64.URLEncoding.EncodeToString(append(nonce, sealed...)), nil
 }
 
 func (t *PageToken) decrypt(key [32]byte, s string) error {

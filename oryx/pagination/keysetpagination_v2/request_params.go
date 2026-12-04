@@ -113,12 +113,13 @@ func ParseQueryParams(keys [][32]byte, q url.Values) ([]Option, error) {
 // falls back to using the fallbackEncryptionKey and returns an error if that also fails.
 func ParsePageToken(keys [][32]byte, raw string) (t PageToken, err error) {
 	for i := range keys {
-		err = errors.WithStack(t.decrypt(keys[i], raw))
+		var candidate PageToken
+		err = errors.WithStack(candidate.decrypt(keys[i], raw))
 		if errors.Is(err, ErrInvalidPaginationToken()) {
 			continue
 		}
 		// either we successfully decrypted the token, or we got an error that is not ErrInvalidPaginationToken, in both cases we should return immediately
-		return t, err
+		return candidate, err
 	}
 	// as a last resort, try the fallback key
 	err = t.decrypt(fallbackEncryptionKey, raw)

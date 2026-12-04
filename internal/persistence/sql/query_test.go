@@ -17,14 +17,14 @@ func TestBuildDelete(t *testing.T) {
 	t.Parallel()
 	nid := uuidx.NewV4()
 
-	q, args, err := buildDelete(nid, nil)
+	q, args, err := buildDelete(nid, 42, nil)
 	assert.Error(t, err)
 	assert.Empty(t, q)
 	assert.Empty(t, args)
 
 	obj1, obj2, sub1, obj3 := uuidx.NewV4(), uuidx.NewV4(), uuidx.NewV4(), uuidx.NewV4()
 
-	q, args, err = buildDelete(nid, []*relationtuple.RelationTuple{
+	q, args, err = buildDelete(nid, 42, []*relationtuple.RelationTuple{
 		{
 			Namespace: "ns1",
 			Object:    obj1,
@@ -47,15 +47,15 @@ func TestBuildDelete(t *testing.T) {
 	require.NoError(t, err)
 
 	// parentheses are important here
-	assert.Equal(t, q, "DELETE FROM keto_relation_tuples WHERE ((namespace = ? AND object = ? AND relation = ? AND subject_id = ? AND subject_set_namespace IS NULL AND subject_set_object IS NULL AND subject_set_relation IS NULL) OR (namespace = ? AND object = ? AND relation = ? AND subject_id IS NULL AND subject_set_namespace = ? AND subject_set_object = ? AND subject_set_relation = ?)) AND nid = ?")
-	assert.Equal(t, []any{"ns1", obj1, "rel1", sub1, "ns2", obj2, "rel2", "ns3", obj3, "rel3", nid}, args)
+	assert.Equal(t, q, "UPDATE keto_relation_tuples SET deleted_revision = ? WHERE deleted_revision IS NULL AND ((namespace = ? AND object = ? AND relation = ? AND subject_id = ? AND subject_set_namespace IS NULL AND subject_set_object IS NULL AND subject_set_relation IS NULL) OR (namespace = ? AND object = ? AND relation = ? AND subject_id IS NULL AND subject_set_namespace = ? AND subject_set_object = ? AND subject_set_relation = ?)) AND nid = ?")
+	assert.Equal(t, []any{int64(42), "ns1", obj1, "rel1", sub1, "ns2", obj2, "rel2", "ns3", obj3, "rel3", nid}, args)
 }
 
 func TestBuildInsert(t *testing.T) {
 	t.Parallel()
 	nid := uuidx.NewV4()
 
-	q, args, err := buildInsert(uuidx.NewV4, time.Now(), nid, nil)
+	q, args, err := buildInsert(uuidx.NewV4, time.Now(), nid, 42, nil)
 	assert.Error(t, err)
 	assert.Empty(t, q)
 	assert.Empty(t, args)
@@ -64,7 +64,7 @@ func TestBuildInsert(t *testing.T) {
 
 	now := time.Now()
 
-	q, args, err = buildInsert(uuidx.NewV4, now, nid, []*relationtuple.RelationTuple{
+	q, args, err = buildInsert(uuidx.NewV4, now, nid, 42, []*relationtuple.RelationTuple{
 		{
 			Namespace: "ns1",
 			Object:    obj1,
@@ -86,7 +86,7 @@ func TestBuildInsert(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assert.Equal(t, q, "INSERT INTO keto_relation_tuples (shard_id, nid, namespace, object, relation, subject_id, subject_set_namespace, subject_set_object, subject_set_relation, commit_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+	assert.Equal(t, q, "INSERT INTO keto_relation_tuples (shard_id, nid, namespace, object, relation, subject_id, subject_set_namespace, subject_set_object, subject_set_relation, commit_time, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 	assert.Equal(t, []any{
 		args[0], // this is kind of cheating but we generate the shard id in the buildInsert function
 		nid,
@@ -96,8 +96,9 @@ func TestBuildInsert(t *testing.T) {
 		uuid.NullUUID{UUID: sub1, Valid: true},
 		sql.NullString{}, uuid.NullUUID{}, sql.NullString{},
 		now.UTC(),
+		int64(42),
 
-		args[10], // again, cheating
+		args[11], // again, cheating
 		nid,
 		"ns2",
 		obj2,
@@ -105,6 +106,7 @@ func TestBuildInsert(t *testing.T) {
 		uuid.NullUUID{},
 		sql.NullString{String: "ns3", Valid: true}, uuid.NullUUID{UUID: obj3, Valid: true}, sql.NullString{String: "rel3", Valid: true},
 		now.UTC(),
+		int64(42),
 	}, args)
 }
 

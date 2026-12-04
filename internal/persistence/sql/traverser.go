@@ -90,6 +90,7 @@ func buildFoundExpr(allowedSubjectSets []relationtuple.SubjectSetType, subject r
 	existsQuery := fmt.Sprintf(`EXISTS(
            SELECT 1 FROM keto_relation_tuples
            WHERE nid = current.nid AND
+                 deleted_revision IS NULL AND
                  namespace = current.subject_set_namespace AND
                  object = current.subject_set_object AND
                  relation = current.subject_set_relation AND
@@ -149,6 +150,7 @@ SELECT current.shard_id AS shard_id,
 FROM keto_relation_tuples AS current
 WHERE current.nid = ? AND
       current.shard_id > ? AND
+      current.deleted_revision IS NULL AND
       current.namespace = ? AND
       current.object = ? AND
       current.relation = ? AND
@@ -204,6 +206,7 @@ func (t *Persister) FindTupleWithRelations(ctx context.Context, tuple *relationt
 	}); err != nil {
 		return nil, err
 	}
+	whereLive(query)
 	err = query.Where("relation IN (?)", relations).Limit(1).All(&rows)
 	if err != nil {
 		return nil, sqlcon.HandleError(err)

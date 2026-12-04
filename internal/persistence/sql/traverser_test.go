@@ -21,6 +21,7 @@ func existsFor(t *testing.T, subject relationtuple.Subject) string {
 	return `EXISTS(
            SELECT 1 FROM keto_relation_tuples
            WHERE nid = current.nid AND
+                 deleted_revision IS NULL AND
                  namespace = current.subject_set_namespace AND
                  object = current.subject_set_object AND
                  relation = current.subject_set_relation AND

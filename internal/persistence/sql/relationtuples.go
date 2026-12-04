@@ -46,6 +46,8 @@ type (
 		SubjectSetObject    uuid.NullUUID  `db:"subject_set_object"`
 		SubjectSetRelation  sql.NullString `db:"subject_set_relation"`
 		CommitTime          time.Time      `db:"commit_time"`
+		Revision            int64          `db:"revision"`
+		DeletedRevision     sql.NullInt64  `db:"deleted_revision"`
 	}
 	relationTuples []RelationTuple
 )
@@ -151,6 +153,16 @@ func (p *Persister) whereQuery(ctx context.Context, q *pop.Query, rq *relationtu
 	return nil
 }
 
+func whereLive(q *pop.Query) *pop.Query {
+	return q.Where("deleted_revision IS NULL")
+}
+
+func whereSnapshot(q *pop.Query, revision int64) *pop.Query {
+	return q.
+		Where("revision <= ?", revision).
+		Where("(deleted_revision IS NULL OR deleted_revision > ?)", revision)
+}
+
 // buildPlannerQuery sets the pagination planner constraints.
 func buildPlannerQuery(rq *relationtuple.RelationQuery) paginationplanner.Query {
 	cs := paginationplanner.NewQuery()
@@ -176,12 +188,12 @@ func buildPlannerQuery(rq *relationtuple.RelationQuery) paginationplanner.Query 
 	return cs
 }
 
-func buildDelete(nid uuid.UUID, rs []*relationtuple.RelationTuple) (query string, args []any, err error) {
+func buildDelete(nid uuid.UUID, deletedRevision int64, rs []*relationtuple.RelationTuple) (query string, args []any, err error) {
 	if len(rs) == 0 {
 		return "", nil, errors.WithStack(ketoapi.ErrMalformedInput())
 	}
 
-	args = make([]any, 0, 6*len(rs)+1)
+	args = make([]any, 0, 6*len(rs)+2)
 	ors := make([]string, 0, len(rs))
 	for _, rt := range rs {
 		switch s := rt.Subject.(type) {
@@ -196,7 +208,8 @@ func buildDelete(nid uuid.UUID, rs []*relationtuple.RelationTuple) (query string
 		}
 	}
 
-	query = fmt.Sprintf("DELETE FROM %s WHERE (%s) AND nid = ?", (&RelationTuple{}).TableName(), strings.Join(ors, " OR "))
+	query = fmt.Sprintf("UPDATE %s SET deleted_revision = ? WHERE deleted_revision IS NULL AND (%s) AND nid = ?", (&RelationTuple{}).TableName(), strings.Join(ors, " OR "))
+	args = append([]any{deletedRevision}, args...)
 	args = append(args, nid)
 	return query, args, nil
 }
@@ -211,20 +224,28 @@ func (p *Persister) DeleteRelationTuples(ctx context.Context, rs ...*relationtup
 	defer otelx.End(span, &err)
 
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		for chunk := range slices.Chunk(rs, chunkSizeDeleteTuple) {
-			q, args, err := buildDelete(p.NetworkID(ctx), chunk)
-			if err != nil {
-				return err
-			}
-			if q == "" {
-				continue
-			}
-			if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
-				return sqlcon.HandleError(err)
-			}
+		revision, err := p.nextSnapshotRevision(ctx)
+		if err != nil {
+			return err
 		}
-		return nil
+		return p.deleteRelationTuples(ctx, revision, rs...)
 	})
+}
+
+func (p *Persister) deleteRelationTuples(ctx context.Context, revision int64, rs ...*relationtuple.RelationTuple) error {
+	for chunk := range slices.Chunk(rs, chunkSizeDeleteTuple) {
+		q, args, err := buildDelete(p.NetworkID(ctx), revision, chunk)
+		if err != nil {
+			return err
+		}
+		if q == "" {
+			continue
+		}
+		if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
+			return sqlcon.HandleError(err)
+		}
+	}
+	return nil
 }
 
 func (p *Persister) DeleteAllRelationTuples(ctx context.Context, query *relationtuple.RelationQuery) (err error) {
@@ -232,14 +253,16 @@ func (p *Persister) DeleteAllRelationTuples(ctx context.Context, query *relation
 	defer otelx.End(span, &err)
 
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		sqlQuery := p.queryWithNetwork(ctx)
-		err := p.whereQuery(ctx, sqlQuery, query)
+		revision, err := p.nextSnapshotRevision(ctx)
 		if err != nil {
 			return err
 		}
 
-		var res relationTuples
-		return sqlQuery.Delete(&res)
+		q, args, err := p.buildDeleteAll(p.NetworkID(ctx), revision, query)
+		if err != nil {
+			return err
+		}
+		return sqlcon.HandleError(p.Connection(ctx).RawQuery(q, args...).Exec())
 	})
 }
 
@@ -249,21 +272,66 @@ func (p *Persister) GetRelationTuples(ctx context.Context, query *relationtuple.
 
 	constraints := buildPlannerQuery(query)
 
-	sqlQuery := p.queryWithNetwork(ctx)
-	err = p.whereQuery(ctx, sqlQuery, query)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	paginator, err := p.planner.GetPaginator(constraints, pageOpts...)
 	if err != nil {
 		return nil, nil, err
 	}
-	sqlQuery = sqlQuery.Scope(keysetpagination.Paginate[*RelationTuple](paginator))
+	if snapshot, ok := paginator.Snapshot(); ok && snapshot.ExpiresAt.Before(time.Now().UTC()) {
+		return nil, nil, keysetpagination.ErrSnapshotExpired()
+	}
 
 	var res relationTuples
-	if err := sqlQuery.All(&res); err != nil {
-		return nil, nil, sqlcon.HandleError(err)
+	if err := p.WithLatestSnapshot(ctx, func(ctx context.Context) error {
+		snapshot, hasSnapshot := paginator.Snapshot()
+		revision, snapshotAvailable, err := p.currentSnapshotRevision(ctx)
+		if err != nil {
+			return err
+		}
+		if !snapshotAvailable {
+			if hasSnapshot {
+				// A snapshot token can only be honored while the versioned
+				// storage is available. Returning a partial snapshot would mix
+				// data from different points in time.
+				return keysetpagination.ErrSnapshotExpired()
+			}
+		} else if !hasSnapshot {
+			if paginator.HasToken() {
+				// Legacy tokens did not carry a snapshot. Continuing them
+				// against a newer database state would return mixed data.
+				return keysetpagination.ErrSnapshotExpired()
+			}
+			paginator = paginator.WithSnapshot(keysetpagination.NewSnapshot(revision))
+			snapshot, _ = paginator.Snapshot()
+		}
+
+		sqlQuery := p.queryWithNetwork(ctx)
+		if err := p.whereQuery(ctx, sqlQuery, query); err != nil {
+			return err
+		}
+		if snapshotAvailable {
+			sqlQuery = whereSnapshot(sqlQuery, snapshot.Version)
+			sqlQuery = sqlQuery.Select(
+				"shard_id", "nid", "namespace", "object", "relation",
+				"subject_id", "subject_set_namespace", "subject_set_object", "subject_set_relation",
+				"commit_time", "revision", "deleted_revision",
+			)
+		} else {
+			// Historical schemas used by migration tests do not have the
+			// revision columns yet.
+			sqlQuery = sqlQuery.Select(
+				"shard_id", "nid", "namespace", "object", "relation",
+				"subject_id", "subject_set_namespace", "subject_set_object", "subject_set_relation",
+				"commit_time",
+			)
+		}
+		sqlQuery = sqlQuery.Scope(keysetpagination.Paginate[*RelationTuple](paginator))
+
+		if err := sqlQuery.All(&res); err != nil {
+			return sqlcon.HandleError(err)
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 
 	res, nextPage := keysetpagination.Result(res, paginator)
@@ -285,21 +353,22 @@ func (p *Persister) ExistsRelationTuples(ctx context.Context, query *relationtup
 	if err != nil {
 		return false, err
 	}
+	whereLive(sqlQuery)
 	exists, err := sqlQuery.Exists(&RelationTuple{})
 	return exists, sqlcon.HandleError(err)
 }
 
-func buildInsert(newShardID func() uuid.UUID, commitTime time.Time, nid uuid.UUID, rs []*relationtuple.RelationTuple) (query string, args []any, err error) {
+func buildInsert(newShardID func() uuid.UUID, commitTime time.Time, nid uuid.UUID, revision int64, rs []*relationtuple.RelationTuple) (query string, args []any, err error) {
 	if len(rs) == 0 {
 		return "", nil, errors.WithStack(ketoapi.ErrMalformedInput())
 	}
 
 	var q strings.Builder
-	fmt.Fprintf(&q, "INSERT INTO %s (shard_id, nid, namespace, object, relation, subject_id, subject_set_namespace, subject_set_object, subject_set_relation, commit_time) VALUES ", (&RelationTuple{}).TableName())
-	const placeholders = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	fmt.Fprintf(&q, "INSERT INTO %s (shard_id, nid, namespace, object, relation, subject_id, subject_set_namespace, subject_set_object, subject_set_relation, commit_time, revision) VALUES ", (&RelationTuple{}).TableName())
+	const placeholders = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	const separator = ", "
 	q.Grow(len(rs) * (len(placeholders) + len(separator)))
-	args = make([]any, 0, 10*len(rs))
+	args = make([]any, 0, 11*len(rs))
 
 	for i, r := range rs {
 		if r.Subject == nil {
@@ -310,6 +379,7 @@ func buildInsert(newShardID func() uuid.UUID, commitTime time.Time, nid uuid.UUI
 			ID:         newShardID(),
 			NetworkID:  nid,
 			CommitTime: commitTime.UTC(),
+			Revision:   revision,
 		}
 		if err := rt.FromInternal(r); err != nil {
 			return "", nil, err
@@ -319,7 +389,7 @@ func buildInsert(newShardID func() uuid.UUID, commitTime time.Time, nid uuid.UUI
 			q.WriteString(separator)
 		}
 		q.WriteString(placeholders)
-		args = append(args, rt.ID, rt.NetworkID, rt.Namespace, rt.Object, rt.Relation, rt.SubjectID, rt.SubjectSetNamespace, rt.SubjectSetObject, rt.SubjectSetRelation, rt.CommitTime)
+		args = append(args, rt.ID, rt.NetworkID, rt.Namespace, rt.Object, rt.Relation, rt.SubjectID, rt.SubjectSetNamespace, rt.SubjectSetObject, rt.SubjectSetRelation, rt.CommitTime, rt.Revision)
 	}
 
 	query = q.String()
@@ -338,17 +408,25 @@ func (p *Persister) WriteRelationTuples(ctx context.Context, rs ...*relationtupl
 	commitTime := time.Now()
 
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		for chunk := range slices.Chunk(rs, chunkSizeInsertTuple) {
-			q, args, err := buildInsert(p.d.NewShardID, commitTime, p.NetworkID(ctx), chunk)
-			if err != nil {
-				return err
-			}
-			if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
-				return sqlcon.HandleError(err)
-			}
+		revision, err := p.nextSnapshotRevision(ctx)
+		if err != nil {
+			return err
 		}
-		return nil
+		return p.writeRelationTuples(ctx, commitTime, revision, rs...)
 	})
+}
+
+func (p *Persister) writeRelationTuples(ctx context.Context, commitTime time.Time, revision int64, rs ...*relationtuple.RelationTuple) error {
+	for chunk := range slices.Chunk(rs, chunkSizeInsertTuple) {
+		q, args, err := buildInsert(p.d.NewShardID, commitTime, p.NetworkID(ctx), revision, chunk)
+		if err != nil {
+			return err
+		}
+		if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
+			return sqlcon.HandleError(err)
+		}
+	}
+	return nil
 }
 
 func (p *Persister) TransactRelationTuples(ctx context.Context, ins []*relationtuple.RelationTuple, del []*relationtuple.RelationTuple) (err error) {
@@ -360,9 +438,13 @@ func (p *Persister) TransactRelationTuples(ctx context.Context, ins []*relationt
 	}
 
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		if err := p.WriteRelationTuples(ctx, ins...); err != nil {
+		revision, err := p.nextSnapshotRevision(ctx)
+		if err != nil {
 			return err
 		}
-		return p.DeleteRelationTuples(ctx, del...)
+		if err := p.writeRelationTuples(ctx, time.Now(), revision, ins...); err != nil {
+			return err
+		}
+		return p.deleteRelationTuples(ctx, revision, del...)
 	})
 }

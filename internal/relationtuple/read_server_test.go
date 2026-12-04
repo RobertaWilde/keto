@@ -190,6 +190,57 @@ func TestReadHandlers(t *testing.T) {
 			assert.Equal(t, "", secondResp.NextPageToken)
 		})
 
+		t.Run("case=pagination snapshot excludes writes after the first page", func(t *testing.T) {
+			nspace := newNamespace(t)
+			tuples := make([]*ketoapi.RelationTuple, 6)
+			for i := range tuples {
+				tuples[i] = &ketoapi.RelationTuple{
+					Namespace: nspace.Name,
+					Object:    fmt.Sprintf("o%d", i),
+					Relation:  "r",
+					SubjectID: new(fmt.Sprintf("s%d", i)),
+				}
+			}
+			testhelpers.MapAndInsertTuples(t, reg, tuples...)
+
+			resp, err := ts.Client().Get(ts.URL + relationtuple.ReadRouteBase + "?" + url.Values{
+				"namespace": {nspace.Name},
+				"page_size": {"2"},
+			}.Encode())
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			var page ketoapi.GetResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&page))
+			require.Len(t, page.RelationTuples, 2)
+			require.NotEmpty(t, page.NextPageToken)
+			got := page.RelationTuples
+
+			testhelpers.MapAndInsertTuples(t, reg, &ketoapi.RelationTuple{
+				Namespace: nspace.Name,
+				Object:    "o-new",
+				Relation:  "r",
+				SubjectID: new("s-new"),
+			})
+
+			for page.NextPageToken != "" {
+				resp, err = ts.Client().Get(ts.URL + relationtuple.ReadRouteBase + "?" + url.Values{
+					"namespace":  {nspace.Name},
+					"page_size":  {"2"},
+					"page_token": {page.NextPageToken},
+				}.Encode())
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+
+				page = ketoapi.GetResponse{}
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&page))
+				got = append(got, page.RelationTuples...)
+			}
+
+			require.Len(t, got, len(tuples))
+			assert.ElementsMatch(t, tuples, got)
+		})
+
 		t.Run("case=returs bad request on invalid page size", func(t *testing.T) {
 			resp, err := ts.Client().Get(ts.URL + relationtuple.ReadRouteBase + "?" + url.Values{
 				"page_size": {"foo"},

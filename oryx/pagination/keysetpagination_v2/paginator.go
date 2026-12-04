@@ -21,6 +21,7 @@ type (
 		token, defaultToken        PageToken
 		size, defaultSize, maxSize int
 		isLast                     bool
+		snapshot                   *Snapshot
 	}
 	Option func(*Paginator)
 )
@@ -34,6 +35,26 @@ var dbStructTagMapper = reflectx.NewMapper("db")
 
 func (p *Paginator) DefaultToken() PageToken { return p.defaultToken }
 func (p *Paginator) IsLast() bool            { return p.isLast }
+
+// HasToken reports whether this paginator was initialized with an explicit
+// page token (as opposed to the first page of a new pagination).
+func (p *Paginator) HasToken() bool { return p.token.cols != nil }
+
+// Snapshot returns the snapshot bound to this paginator, if any.
+func (p *Paginator) Snapshot() (Snapshot, bool) {
+	if p.snapshot == nil {
+		return Snapshot{}, false
+	}
+	return *p.snapshot, true
+}
+
+// WithSnapshot binds the paginator and every subsequent page to a snapshot.
+func (p *Paginator) WithSnapshot(s Snapshot) *Paginator {
+	p.snapshot = &s
+	p.token = p.PageToken().WithSnapshot(s)
+	p.defaultToken = p.defaultToken.WithSnapshot(s)
+	return p
+}
 
 func (p *Paginator) PageToken() PageToken {
 	if p.token.cols != nil {
@@ -77,6 +98,9 @@ func (p *Paginator) ToOptions() []Option {
 	if p.isLast {
 		opts = append(opts, withIsLast(p.isLast))
 	}
+	if p.snapshot != nil {
+		opts = append(opts, WithSnapshot(*p.snapshot))
+	}
 	return opts
 }
 
@@ -117,12 +141,18 @@ func ResultFunc[I any](items []I, p *Paginator, extractor func(last I, colName s
 		}
 	}
 
+	nextToken := NewPageToken(newCols...)
+	if p.snapshot != nil {
+		nextToken = nextToken.WithSnapshot(*p.snapshot)
+	}
+
 	return items, &Paginator{
-		token:        NewPageToken(newCols...),
+		token:        nextToken,
 		defaultToken: p.defaultToken,
 		size:         p.size,
 		defaultSize:  p.defaultSize,
 		maxSize:      p.maxSize,
+		snapshot:     p.snapshot,
 	}
 }
 
@@ -142,6 +172,17 @@ func WithToken(t PageToken) Option {
 	return func(p *Paginator) { p.token = t }
 }
 
+// WithSnapshot binds a paginator to a snapshot. Normally the snapshot is
+// recovered from WithToken; this option is useful when starting a pagination
+// at a specific version.
+func WithSnapshot(s Snapshot) Option {
+	return func(p *Paginator) {
+		p.snapshot = &s
+		p.token = p.token.WithSnapshot(s)
+		p.defaultToken = p.defaultToken.WithSnapshot(s)
+	}
+}
+
 func WithDefaultToken(t PageToken) Option {
 	return func(p *Paginator) { p.defaultToken = t }
 }
@@ -158,6 +199,11 @@ func NewPaginator(modifiers ...Option) (*Paginator, error) {
 	}
 	for _, f := range modifiers {
 		f(p)
+	}
+	if s, ok := p.token.Snapshot(); ok {
+		p.snapshot = &s
+	} else if s, ok := p.defaultToken.Snapshot(); ok {
+		p.snapshot = &s
 	}
 	if err := p.validatePageToken(); err != nil {
 		return nil, err

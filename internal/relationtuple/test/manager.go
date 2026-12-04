@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/gofrs/uuid"
 	keysetpagination "github.com/ory/x/pagination/keysetpagination_v2"
@@ -299,6 +300,79 @@ func ManagerTest(t *testing.T, m relationtuple.Manager) {
 					}
 				})
 			}
+		})
+
+		t.Run("case=pagination is isolated from concurrent writes", func(t *testing.T) {
+			for name, mutate := range map[string]func(*testing.T, *testhelpers.TupleFactory, []*relationtuple.RelationTuple){
+				"insert": func(t *testing.T, tf *testhelpers.TupleFactory, _ []*relationtuple.RelationTuple) {
+					require.NoError(t, m.WriteRelationTuples(t.Context(), tf.Tuple(t, "Obj:o0#r@s-new")))
+				},
+				"delete": func(t *testing.T, _ *testhelpers.TupleFactory, original []*relationtuple.RelationTuple) {
+					require.NoError(t, m.DeleteRelationTuples(t.Context(), original[5]))
+				},
+				"replace": func(t *testing.T, tf *testhelpers.TupleFactory, original []*relationtuple.RelationTuple) {
+					require.NoError(t, m.TransactRelationTuples(t.Context(),
+						[]*relationtuple.RelationTuple{tf.Tuple(t, "Obj:o3#r@s3-replaced")},
+						[]*relationtuple.RelationTuple{original[3]},
+					))
+				},
+			} {
+				t.Run(name, func(t *testing.T) {
+					tf := testhelpers.NewTupleFactory()
+					namespace := tf.NS("Obj")
+					original := make([]*relationtuple.RelationTuple, 8)
+					for i := range original {
+						original[i] = tf.Tuple(t, fmt.Sprintf("Obj:o%d#r@s%d", i, i))
+					}
+					require.NoError(t, m.WriteRelationTuples(t.Context(), original...))
+
+					nextPage, err := keysetpagination.NewPaginator(keysetpagination.WithSize(2))
+					require.NoError(t, err)
+
+					firstPage, nextPage, err := m.GetRelationTuples(t.Context(), &relationtuple.RelationQuery{
+						Namespace: &namespace,
+					}, nextPage.ToOptions()...)
+					require.NoError(t, err)
+					require.Len(t, firstPage, 2)
+					require.False(t, nextPage.IsLast())
+
+					mutate(t, tf, original)
+
+					got := append([]*relationtuple.RelationTuple{}, firstPage...)
+					for !nextPage.IsLast() {
+						var page []*relationtuple.RelationTuple
+						page, nextPage, err = m.GetRelationTuples(t.Context(), &relationtuple.RelationQuery{
+							Namespace: &namespace,
+						}, nextPage.ToOptions()...)
+						require.NoError(t, err)
+						got = append(got, page...)
+					}
+
+					require.Len(t, got, len(original))
+					require.ElementsMatch(t, original, got,
+						"pages must reflect the data from the first page's snapshot without duplicates or omissions")
+				})
+			}
+		})
+
+		t.Run("case=expired snapshot is rejected", func(t *testing.T) {
+			tf := testhelpers.NewTupleFactory()
+			namespace := tf.NS("Obj")
+			require.NoError(t, m.WriteRelationTuples(t.Context(), tf.Tuple(t, "Obj:o#r@s")))
+
+			nextPage, err := keysetpagination.NewPaginator(
+				keysetpagination.WithSize(1),
+				keysetpagination.WithSnapshot(keysetpagination.Snapshot{
+					Version:   1,
+					ExpiresAt: time.Now().Add(-time.Minute),
+				}),
+			)
+			require.NoError(t, err)
+
+			_, _, err = m.GetRelationTuples(t.Context(), &relationtuple.RelationQuery{
+				Namespace: &namespace,
+			}, nextPage.ToOptions()...)
+			require.ErrorContains(t, err, "snapshot expired")
 		})
 
 		t.Run("case=empty list", func(t *testing.T) {
