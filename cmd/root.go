@@ -17,6 +17,7 @@ import (
 	"github.com/ory/x/configx"
 
 	"github.com/ory/keto/cmd/check"
+	"github.com/ory/keto/cmd/delegation"
 	"github.com/ory/keto/cmd/expand"
 	"github.com/ory/keto/cmd/migrate"
 	"github.com/ory/keto/cmd/namespace"
@@ -38,6 +39,7 @@ func NewRootCmd(opts ...ketoctx.Option) *cobra.Command {
 	relationtuple.RegisterCommandsRecursive(cmd)
 	namespace.RegisterCommandsRecursive(cmd, opts)
 	migrate.RegisterCommandsRecursive(cmd, opts)
+	delegation.RegisterCommandsRecursive(cmd, opts)
 	server.RegisterCommandsRecursive(cmd, opts)
 	check.RegisterCommandsRecursive(cmd)
 	expand.RegisterCommandsRecursive(cmd)
