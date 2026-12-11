@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid80406",
+  "B": "/home/dev/feedback/uid80406",
+  "sha": "8ada31ebc465c5e167ee9f714f9d19be49796b8c",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "ory",
+    "repo": "keto",
+    "sha": "8ada31ebc465c5e167ee9f714f9d19be49796b8c"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "keto",
+    "cloneUrl": "https://github.com/RobertaWilde/keto.git"
+  },
+  "at": "2026-12-11T01:29:17.686Z"
+}

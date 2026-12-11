@@ -482,5 +482,51 @@ func TestWriteHandlers(t *testing.T) {
 			require.NoError(t, err)
 			assert.Contains(t, string(errContent), "unknown_action_foo")
 		})
+
+		t.Run("case=reports failing delta index without partial write", func(t *testing.T) {
+			nspace := addNamespace(t)
+			relation := "batch-delta-index"
+
+			deltas := []*ketoapi.PatchDelta{
+				{
+					Action: ketoapi.ActionInsert,
+					RelationTuple: &ketoapi.RelationTuple{
+						Namespace: nspace.Name,
+						Object:    "before-failure",
+						Relation:  relation,
+						SubjectID: new("valid-subject"),
+					},
+				},
+				{
+					Action: ketoapi.ActionInsert,
+					RelationTuple: &ketoapi.RelationTuple{
+						Namespace: nspace.Name,
+						Object:    "missing-subject",
+						Relation:  relation,
+					},
+				},
+			}
+
+			body, err := json.Marshal(deltas)
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodPatch, ts.URL+relationtuple.WriteRouteBase, bytes.NewBuffer(body))
+			require.NoError(t, err)
+			resp, err := ts.Client().Do(req) //nolint:gosec // Test code with controlled URL.
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errContent, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Contains(t, string(errContent), "patch delta index 1 is invalid")
+			assert.Contains(t, string(errContent), "subject is not allowed to be nil")
+
+			actualRTs, _, err := reg.RelationTupleManager().GetRelationTuples(t.Context(), &relationtuple.RelationQuery{
+				Namespace: &nspace.Name,
+				Relation:  &relation,
+			})
+			require.NoError(t, err)
+			assert.Empty(t, actualRTs)
+		})
 	})
 }

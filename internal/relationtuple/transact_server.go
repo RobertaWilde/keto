@@ -6,6 +6,7 @@ package relationtuple
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"net/http"
 
 	"connectrpc.com/connect"
@@ -23,28 +24,67 @@ import (
 
 var _ relationtuplesconnect.WriteServiceHandler = (*WriteHandler)(nil)
 
-func protoTuplesWithAction(deltas []*rts.RelationTupleDelta, action rts.RelationTupleDelta_Action) (filtered []*ketoapi.RelationTuple, err error) {
-	for _, d := range deltas {
+type indexedAPITuple struct {
+	DeltaIndex int
+	Tuple      *ketoapi.RelationTuple
+}
+
+func protoTuplesWithAction(deltas []*rts.RelationTupleDelta, action rts.RelationTupleDelta_Action) (filtered []indexedAPITuple, err error) {
+	for i, d := range deltas {
 		if d.Action == action {
 			it, err := (&ketoapi.RelationTuple{}).FromDataProvider(d.RelationTuple)
 			if err != nil {
-				return nil, err
+				return nil, errors.Wrapf(err, "relation tuple delta at index %d is invalid", i)
 			}
-			filtered = append(filtered, it)
+			filtered = append(filtered, indexedAPITuple{DeltaIndex: i, Tuple: it})
 		}
 	}
 	return
 }
 
+func annotateBatchRequestIndex(err error, insertRequestIndexes, deleteRequestIndexes []int) {
+	var batchErr *BatchWriteError
+	if !stderrors.As(err, &batchErr) {
+		return
+	}
+
+	requestIndexes := insertRequestIndexes
+	if batchErr.Action == BatchActionDelete {
+		requestIndexes = deleteRequestIndexes
+	}
+	if batchErr.HasActionIndex && batchErr.ActionIndex >= 0 && batchErr.ActionIndex < len(requestIndexes) {
+		batchErr.RequestDeltaIndex = requestIndexes[batchErr.ActionIndex]
+		batchErr.HasRequestDeltaIndex = true
+		return
+	}
+	if batchErr.HasChunkRange && batchErr.ChunkStart >= 0 && len(requestIndexes) > 0 {
+		batchErr.RequestDeltaIndex = requestIndexes[min(batchErr.ChunkStart, len(requestIndexes)-1)]
+		batchErr.HasRequestDeltaIndex = true
+	}
+}
+
 func (h *WriteHandler) TransactRelationTuples(ctx context.Context, req *connect.Request[rts.TransactRelationTuplesRequest]) (*connect.Response[rts.TransactRelationTuplesResponse], error) {
-	insertTuples, err := protoTuplesWithAction(req.Msg.RelationTupleDeltas, rts.RelationTupleDelta_ACTION_INSERT)
+	insertDeltas, err := protoTuplesWithAction(req.Msg.RelationTupleDeltas, rts.RelationTupleDelta_ACTION_INSERT)
 	if err != nil {
 		return nil, err
 	}
 
-	deleteTuples, err := protoTuplesWithAction(req.Msg.RelationTupleDeltas, rts.RelationTupleDelta_ACTION_DELETE)
+	deleteDeltas, err := protoTuplesWithAction(req.Msg.RelationTupleDeltas, rts.RelationTupleDelta_ACTION_DELETE)
 	if err != nil {
 		return nil, err
+	}
+
+	insertTuples := make([]*ketoapi.RelationTuple, len(insertDeltas))
+	insertRequestIndexes := make([]int, len(insertDeltas))
+	for i, delta := range insertDeltas {
+		insertTuples[i] = delta.Tuple
+		insertRequestIndexes[i] = delta.DeltaIndex
+	}
+	deleteTuples := make([]*ketoapi.RelationTuple, len(deleteDeltas))
+	deleteRequestIndexes := make([]int, len(deleteDeltas))
+	for i, delta := range deleteDeltas {
+		deleteTuples[i] = delta.Tuple
+		deleteRequestIndexes[i] = delta.DeltaIndex
 	}
 
 	err = h.d.RelationTupleManager().Transaction(ctx, func(ctx context.Context) error {
@@ -56,6 +96,7 @@ func (h *WriteHandler) TransactRelationTuples(ctx context.Context, req *connect.
 	})
 
 	if err != nil {
+		annotateBatchRequestIndex(err, insertRequestIndexes, deleteRequestIndexes)
 		return nil, err
 	}
 
@@ -240,10 +281,10 @@ func (h *WriteHandler) deleteRelations(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func internalTuplesWithAction(deltas []*ketoapi.PatchDelta, action ketoapi.PatchAction) (filtered []*ketoapi.RelationTuple) {
-	for _, d := range deltas {
+func internalTuplesWithAction(deltas []*ketoapi.PatchDelta, action ketoapi.PatchAction) (filtered []indexedAPITuple) {
+	for i, d := range deltas {
 		if d.Action == action {
-			filtered = append(filtered, d.RelationTuple)
+			filtered = append(filtered, indexedAPITuple{DeltaIndex: i, Tuple: d.RelationTuple})
 		}
 	}
 	return
@@ -279,26 +320,38 @@ func (h *WriteHandler) patchRelationTuples(w http.ResponseWriter, r *http.Reques
 		h.d.Writer().WriteError(w, r, herodot.ErrBadRequest().WithError(err.Error()))
 		return
 	}
-	for _, d := range deltas {
+	for i, d := range deltas {
 		if d.RelationTuple == nil {
-			h.d.Writer().WriteError(w, r, herodot.ErrBadRequest().WithError("relation_tuple is missing"))
+			h.d.Writer().WriteError(w, r, herodot.ErrBadRequest().WithErrorf("relation_tuple is missing at delta index %d", i))
 			return
 		}
 		if err := d.RelationTuple.Validate(); err != nil {
-			h.d.Writer().WriteError(w, r, err)
+			h.d.Writer().WriteError(w, r, errors.Wrapf(err, "patch delta index %d is invalid", i))
 			return
 		}
 
 		switch d.Action {
 		case ketoapi.ActionInsert, ketoapi.ActionDelete:
 		default:
-			h.d.Writer().WriteError(w, r, herodot.ErrBadRequest().WithError("unknown action "+string(d.Action)))
+			h.d.Writer().WriteError(w, r, herodot.ErrBadRequest().WithErrorf("unknown action %q at delta index %d", d.Action, i))
 			return
 		}
 	}
 
-	insertTuples := internalTuplesWithAction(deltas, ketoapi.ActionInsert)
-	deleteTuples := internalTuplesWithAction(deltas, ketoapi.ActionDelete)
+	insertDeltas := internalTuplesWithAction(deltas, ketoapi.ActionInsert)
+	deleteDeltas := internalTuplesWithAction(deltas, ketoapi.ActionDelete)
+	insertTuples := make([]*ketoapi.RelationTuple, len(insertDeltas))
+	insertRequestIndexes := make([]int, len(insertDeltas))
+	for i, delta := range insertDeltas {
+		insertTuples[i] = delta.Tuple
+		insertRequestIndexes[i] = delta.DeltaIndex
+	}
+	deleteTuples := make([]*ketoapi.RelationTuple, len(deleteDeltas))
+	deleteRequestIndexes := make([]int, len(deleteDeltas))
+	for i, delta := range deleteDeltas {
+		deleteTuples[i] = delta.Tuple
+		deleteRequestIndexes[i] = delta.DeltaIndex
+	}
 
 	err := h.d.RelationTupleManager().Transaction(ctx, func(ctx context.Context) error {
 		its, err := h.d.Mapper().FromTuple(ctx, append(insertTuples, deleteTuples...)...)
@@ -310,6 +363,7 @@ func (h *WriteHandler) patchRelationTuples(w http.ResponseWriter, r *http.Reques
 	})
 
 	if err != nil {
+		annotateBatchRequestIndex(err, insertRequestIndexes, deleteRequestIndexes)
 		h.d.Writer().WriteError(w, r, err)
 		return
 	}

@@ -183,7 +183,15 @@ func buildDelete(nid uuid.UUID, rs []*relationtuple.RelationTuple) (query string
 
 	args = make([]any, 0, 6*len(rs)+1)
 	ors := make([]string, 0, len(rs))
-	for _, rt := range rs {
+	for i, rt := range rs {
+		if rt == nil {
+			return "", nil, &relationtuple.BatchWriteError{
+				Action:         relationtuple.BatchActionDelete,
+				ActionIndex:    i,
+				HasActionIndex: true,
+				Err:            errors.WithStack(ketoapi.ErrMalformedInput().WithError("relation tuple is nil")),
+			}
+		}
 		switch s := rt.Subject.(type) {
 		case *relationtuple.SubjectID:
 			ors = append(ors, "(namespace = ? AND object = ? AND relation = ? AND subject_id = ? AND subject_set_namespace IS NULL AND subject_set_object IS NULL AND subject_set_relation IS NULL)")
@@ -192,7 +200,13 @@ func buildDelete(nid uuid.UUID, rs []*relationtuple.RelationTuple) (query string
 			ors = append(ors, "(namespace = ? AND object = ? AND relation = ? AND subject_id IS NULL AND subject_set_namespace = ? AND subject_set_object = ? AND subject_set_relation = ?)")
 			args = append(args, rt.Namespace, rt.Object, rt.Relation, s.Namespace, s.Object, s.Relation)
 		case nil:
-			return "", nil, errors.WithStack(ketoapi.ErrNilSubject())
+			return "", nil, &relationtuple.BatchWriteError{
+				Action:         relationtuple.BatchActionDelete,
+				ActionIndex:    i,
+				HasActionIndex: true,
+				Tuple:          rt,
+				Err:            errors.WithStack(ketoapi.ErrNilSubject()),
+			}
 		}
 	}
 
@@ -210,21 +224,30 @@ func (p *Persister) DeleteRelationTuples(ctx context.Context, rs ...*relationtup
 		trace.WithAttributes(attribute.Int("count", len(rs))))
 	defer otelx.End(span, &err)
 
+	batchID := newBatchWriteID()
+	span.SetAttributes(attribute.String("batch_id", batchID))
+
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		for chunk := range slices.Chunk(rs, chunkSizeDeleteTuple) {
-			q, args, err := buildDelete(p.NetworkID(ctx), chunk)
-			if err != nil {
-				return err
-			}
-			if q == "" {
-				continue
-			}
+		return p.deleteRelationTuplesChunked(ctx, batchID, rs)
+	})
+}
+
+func (p *Persister) deleteRelationTuplesChunked(ctx context.Context, batchID string, rs []*relationtuple.RelationTuple) error {
+	chunkStart := 0
+	for chunk := range slices.Chunk(rs, chunkSizeDeleteTuple) {
+		chunkEnd := chunkStart + len(chunk)
+		q, args, err := buildDelete(p.NetworkID(ctx), chunk)
+		if err != nil {
+			return enrichBatchWriteError(err, batchID, relationtuple.BatchActionDelete, chunkStart, chunkEnd)
+		}
+		if q != "" {
 			if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
-				return sqlcon.HandleError(err)
+				return enrichBatchWriteError(sqlcon.HandleError(err), batchID, relationtuple.BatchActionDelete, chunkStart, chunkEnd)
 			}
 		}
-		return nil
-	})
+		chunkStart = chunkEnd
+	}
+	return nil
 }
 
 func (p *Persister) DeleteAllRelationTuples(ctx context.Context, query *relationtuple.RelationQuery) (err error) {
@@ -302,8 +325,22 @@ func buildInsert(newShardID func() uuid.UUID, commitTime time.Time, nid uuid.UUI
 	args = make([]any, 0, 10*len(rs))
 
 	for i, r := range rs {
+		if r == nil {
+			return "", nil, &relationtuple.BatchWriteError{
+				Action:         relationtuple.BatchActionInsert,
+				ActionIndex:    i,
+				HasActionIndex: true,
+				Err:            errors.WithStack(ketoapi.ErrMalformedInput().WithError("relation tuple is nil")),
+			}
+		}
 		if r.Subject == nil {
-			return "", nil, errors.WithStack(ketoapi.ErrNilSubject())
+			return "", nil, &relationtuple.BatchWriteError{
+				Action:         relationtuple.BatchActionInsert,
+				ActionIndex:    i,
+				HasActionIndex: true,
+				Tuple:          r,
+				Err:            errors.WithStack(ketoapi.ErrNilSubject()),
+			}
 		}
 
 		rt := &RelationTuple{
@@ -335,20 +372,29 @@ func (p *Persister) WriteRelationTuples(ctx context.Context, rs ...*relationtupl
 		trace.WithAttributes(attribute.Int("count", len(rs))))
 	defer otelx.End(span, &err)
 
-	commitTime := time.Now()
+	batchID := newBatchWriteID()
+	span.SetAttributes(attribute.String("batch_id", batchID))
 
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		for chunk := range slices.Chunk(rs, chunkSizeInsertTuple) {
-			q, args, err := buildInsert(p.d.NewShardID, commitTime, p.NetworkID(ctx), chunk)
-			if err != nil {
-				return err
-			}
-			if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
-				return sqlcon.HandleError(err)
-			}
-		}
-		return nil
+		return p.writeRelationTuplesChunked(ctx, batchID, rs)
 	})
+}
+
+func (p *Persister) writeRelationTuplesChunked(ctx context.Context, batchID string, rs []*relationtuple.RelationTuple) error {
+	commitTime := time.Now()
+	chunkStart := 0
+	for chunk := range slices.Chunk(rs, chunkSizeInsertTuple) {
+		chunkEnd := chunkStart + len(chunk)
+		q, args, err := buildInsert(p.d.NewShardID, commitTime, p.NetworkID(ctx), chunk)
+		if err != nil {
+			return enrichBatchWriteError(err, batchID, relationtuple.BatchActionInsert, chunkStart, chunkEnd)
+		}
+		if err := p.Connection(ctx).RawQuery(q, args...).Exec(); err != nil {
+			return enrichBatchWriteError(sqlcon.HandleError(err), batchID, relationtuple.BatchActionInsert, chunkStart, chunkEnd)
+		}
+		chunkStart = chunkEnd
+	}
+	return nil
 }
 
 func (p *Persister) TransactRelationTuples(ctx context.Context, ins []*relationtuple.RelationTuple, del []*relationtuple.RelationTuple) (err error) {
@@ -359,10 +405,17 @@ func (p *Persister) TransactRelationTuples(ctx context.Context, ins []*relationt
 		return nil
 	}
 
+	batchID := newBatchWriteID()
+	span.SetAttributes(
+		attribute.String("batch_id", batchID),
+		attribute.Int("insert_count", len(ins)),
+		attribute.Int("delete_count", len(del)),
+	)
+
 	return p.Transaction(ctx, func(ctx context.Context) error {
-		if err := p.WriteRelationTuples(ctx, ins...); err != nil {
+		if err := p.writeRelationTuplesChunked(ctx, batchID, ins); err != nil {
 			return err
 		}
-		return p.DeleteRelationTuples(ctx, del...)
+		return p.deleteRelationTuplesChunked(ctx, batchID, del)
 	})
 }
